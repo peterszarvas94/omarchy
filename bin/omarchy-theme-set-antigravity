@@ -1,0 +1,144 @@
+#!/bin/bash
+
+# omarchy:summary=Sync the generated Omarchy theme to the Antigravity desktop app
+# omarchy:args=[--activate]
+# omarchy:hidden=true
+
+set -euo pipefail
+
+activate=0
+case "${1:-}" in
+  --activate) activate=1 ;;
+  "") ;;
+  -h | --help)
+    echo "Usage: omarchy-theme-set-antigravity [--activate]"
+    exit 0
+    ;;
+  *)
+    echo "Usage: omarchy-theme-set-antigravity [--activate]" >&2
+    exit 1
+    ;;
+esac
+if (( $# > 1 )); then
+  echo "Usage: omarchy-theme-set-antigravity [--activate]" >&2
+  exit 1
+fi
+
+source_path="$HOME/.local/state/omarchy/current/theme/antigravity.json"
+app_dir="${ANTIGRAVITY_APP_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/Antigravity}"
+config_path="${ANTIGRAVITY_CONFIG_PATH:-$HOME/.gemini/config/config.json}"
+
+# Antigravity Desktop keeps Electron state under ~/.config/Antigravity, while
+# ~/.gemini/config is shared with the CLI (agy) on headless/remote machines too.
+# Gate on the desktop app directory so theme switches only sync client machines
+# where Antigravity Desktop has been opened and never touch CLI-only servers.
+if [[ ! -d $app_dir ]]; then
+  if (( activate == 1 )); then
+    echo "Open Antigravity before activating its Omarchy theme." >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+# Theme setters release this lock before running app helpers. Hold it through
+# publication so a setter cannot swap the source directory mid-read and an
+# older helper cannot publish after a newer helper.
+exec {theme_lock}>"${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock"
+flock "$theme_lock"
+
+if [[ ! -f $source_path ]]; then
+  echo "Skipping Antigravity theme: refresh the current Omarchy theme to generate its palette." >&2
+  if (( activate == 1 )); then
+    exit 1
+  fi
+  exit 0
+fi
+palette=$(<"$source_path")
+
+if ! jq -e '
+  def rgb: type == "string" and test("^#[0-9a-fA-F]{6}$");
+  type == "object" and
+  ((keys - ["mode", "seeds"]) | length == 0) and
+  (.mode == "dark" or .mode == "light") and
+  (.seeds | type == "object") and
+  ((.seeds | keys - ["background", "foregroundOverride", "primary", "primaryForegroundOverride", "codeForegroundOverride", "preset"]) | length == 0) and
+  (.seeds.background | rgb) and
+  (.seeds.foregroundOverride | rgb) and
+  (.seeds.primary | rgb) and
+  (if (.seeds | has("primaryForegroundOverride")) then (.seeds.primaryForegroundOverride | rgb) else true end) and
+  (if (.seeds | has("codeForegroundOverride")) then (.seeds.codeForegroundOverride | rgb) else true end) and
+  (.seeds.preset | type == "string" and length > 0 and (contains("{{") | not))
+' <<<"$palette" >/dev/null 2>&1; then
+  echo "Skipping Antigravity theme: generated colors are invalid or unresolved." >&2
+  if (( activate == 1 )); then
+    exit 1
+  fi
+  exit 0
+fi
+
+mode=$(jq -r '.mode' <<<"$palette")
+if [[ $mode == "light" ]]; then
+  slot="customThemeSeedsLight"
+else
+  slot="customThemeSeedsDark"
+fi
+seeds=$(jq -c '.seeds' <<<"$palette")
+
+# Write through a dotfiles symlink rather than replacing it.
+target_path=$(realpath -m "$config_path")
+
+if [[ -e $target_path && ! -f $target_path ]]; then
+  echo "Skipping Antigravity theme: config path is not a regular file ($config_path)." >&2
+  if (( activate == 1 )); then
+    exit 1
+  fi
+  exit 0
+fi
+
+if [[ -f $target_path ]]; then
+  if ! jq -e '
+    type == "object" and
+    ((has("userSettings") | not) or (.userSettings == null) or (.userSettings | type == "object"))
+  ' "$target_path" >/dev/null 2>&1; then
+    echo "Skipping Antigravity theme: existing config is not a valid JSON object ($config_path)." >&2
+    if (( activate == 1 )); then
+      exit 1
+    fi
+    exit 0
+  fi
+
+  # Leave a theme or custom colors picked inside Antigravity alone on normal
+  # switches; only --activate overrides a user-selected slot.
+  if (( activate == 0 )); then
+    if ! jq -e --arg slot "$slot" '
+      (.userSettings // {} | .[$slot]) as $current |
+      ($current == null) or ($current == {}) or (($current | type == "object") and ($current.preset == "Omarchy"))
+    ' "$target_path" >/dev/null 2>&1; then
+      exit 0
+    fi
+  fi
+
+  if (( activate == 1 )); then
+    updated=$(jq --arg slot "$slot" --argjson seeds "$seeds" \
+      '.userSettings = ((.userSettings // {}) | .themeMode = "THEME_MODE_INHERIT" | .[$slot] = $seeds)' \
+      "$target_path")
+  else
+    updated=$(jq --arg slot "$slot" --argjson seeds "$seeds" \
+      '.userSettings = ((.userSettings // {}) | .[$slot] = $seeds)' \
+      "$target_path")
+  fi
+else
+  updated=$(jq -n --arg slot "$slot" --argjson seeds "$seeds" \
+    '{userSettings: {themeMode: "THEME_MODE_INHERIT", ($slot): $seeds}}')
+fi
+
+# Antigravity watches ~/.gemini/config/ and reloads open windows live on atomic
+# replacement. Keep config.json mode 0600, matching UserConfigStore.Edit.
+mkdir -p "${target_path%/*}"
+tmp=$(mktemp "$target_path.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+chmod 600 "$tmp"
+printf '%s\n' "$updated" >"$tmp"
+if [[ ! -f $target_path ]] || ! cmp -s "$tmp" "$target_path"; then
+  mv "$tmp" "$target_path"
+fi

@@ -58,6 +58,14 @@ A theme switch only replaces that file: it never contacts Herdr, touches its `se
 
 The helper holds the theme-switch staging lock while it reads and publishes, so a queued run can't publish an older palette. A palette with unresolved or invalid colors keeps the last good theme and skips without failing the switch.
 
+## Antigravity desktop app
+
+`antigravity.json.tpl` generates the Antigravity desktop app's dark or light theme seeds (`background`, `foregroundOverride`, `primary` and `preset: "Omarchy"`), omitting `primaryForegroundOverride` and `codeForegroundOverride` so Antigravity derives readable contrast against any dark or light palette. `omarchy-theme-set-antigravity` merges those seeds into the matching `userSettings.customThemeSeedsDark` or `userSettings.customThemeSeedsLight` slot of `~/.gemini/config/config.json` (mode `0600`) whenever the desktop app's Electron directory (`$XDG_CONFIG_HOME/Antigravity`, otherwise `~/.config/Antigravity`) exists. Antigravity watches `~/.gemini/config/` and reloads open windows live on atomic replacement, while `omarchy-theme-set-gnome` switches the OS color scheme so `THEME_MODE_INHERIT` follows dark and light themes automatically. Because `~/.gemini/config/` is shared with the `agy` CLI, gating on `~/.config/Antigravity` keeps theme sync strictly client-local and leaves headless or CLI-only servers untouched.
+
+A theme switch only updates a slot when it is unset, empty, or already owned by Omarchy (`preset: "Omarchy"`), leaving every other key and the opposite appearance slot intact, so a theme or custom colors picked inside Antigravity stay picked. Running `omarchy-theme-set-antigravity --activate` writes the current mode's slot unconditionally and sets `userSettings.themeMode` to `THEME_MODE_INHERIT`.
+
+The helper holds the theme-switch staging lock while it reads and publishes, so a queued run can't publish an older palette. A palette with unresolved or invalid colors, or an unreadable `config.json`, keeps the existing config and skips without failing the switch.
+
 ## What an installed theme may not ship
 
 `themes/<name>/` in this repo is Omarchy's own code and is trusted. So is a theme the user wrote by hand in `~/.config/omarchy/themes/<name>/`: it is their machine and their file, and both stage in full.
